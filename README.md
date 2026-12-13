@@ -8,7 +8,7 @@ against it:
 
 | | |
 |---|---|
-| [`SPEC.md`](./SPEC.md) | The protocol, version 1: cipher suites, key schedule, record format, handshake, encrypted calls, error codes, deployment models. |
+| [`SPEC.md`](./SPEC.md) | The protocol, version 2: cipher suites, key schedule, record format, handshake, encrypted calls, error codes, deployment models. |
 | [`vectors/`](./vectors) | Known-answer vectors (`vectors.json`) and the script that generates them from the reference implementation. |
 | [`interop/`](./interop) | A live test: the reference client against a real server of every implementation, all held to the same checks. |
 
@@ -133,11 +133,11 @@ An implementation is listed in SPEC.md §12 once it passes both checks.
    to the table above.
 
 A new client implementation is tested the other way round: run it against one of the servers above
-with the same eight checks.
+with the same ten checks.
 
 ## Changing the protocol
 
-Version 1 is fixed. A change that alters any byte on the wire needs a new protocol version, new
+Version 2 is fixed. A change that alters any byte on the wire needs a new protocol version, new
 suite labels where the key schedule is concerned, and new vectors. Clarifications of SPEC.md that
 do not change what conforming implementations send or accept are welcome as pull requests.
 

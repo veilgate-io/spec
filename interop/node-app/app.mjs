@@ -1,7 +1,7 @@
 // A tiny application server carrying Veilgate in-process, used only by interop/run.mjs.
 //
 //   node interop/node-app/app.mjs --mode=express|nestjs --port=N --downstream=http://127.0.0.1:M
-//        --token=... [--protected-paths=/a,/b/**] [--max-failures=N] [--min-level=3|5]
+//        --token=... [--protected-paths=/a,/b/**] [--max-failures=N] [--min-level=3|5] [--compress=/a,/b/**]
 //        [--open-path=/s] [--call-path=/c] [--session-header=X-Ctx] [--fields=v:ver,suites:algs,...]
 //
 // --mode=express  Express with the @veilgate-io/server middleware          (target "node")
@@ -28,6 +28,7 @@ const options = { token: arg.token };
 if (arg['protected-paths']) options.protectedPaths = arg['protected-paths'].split(',');
 if (arg['max-failures']) options.lockout = { maxFailures: Number(arg['max-failures']) };
 if (arg['min-level']) options.minLevel = Number(arg['min-level']);
+if (arg['compress']) options.compress = arg['compress'].split(',');
 // Transport-cosmetic handshake naming (SPEC.md §4, §5); crypto and records are unchanged.
 if (arg['open-path']) options.openPath = arg['open-path'];
 if (arg['call-path']) options.callPath = arg['call-path'];

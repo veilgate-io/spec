@@ -58,6 +58,26 @@ for (const suite of Object.values(SUITES)) {
   });
 }
 
+// The handshake envelope (§4): keys from the token alone, fixed nonces so the bytes are reproducible.
+{
+  const { createCipheriv } = await import('node:crypto');
+  const okm = await hkdf(await sha256(utf8(TOKEN)), utf8('veilgate v2 open'), utf8('keys'), 64);
+  const sealWith = (key, nonce, aad, plain) => {
+    const c = createCipheriv('aes-256-gcm', key, nonce);
+    c.setAAD(aad);
+    return concat(nonce, c.update(plain), c.final(), c.getAuthTag());
+  };
+  const requestNonce = new Uint8Array(12).map((_, i) => i + 1);
+  const responseNonce = new Uint8Array(12).map((_, i) => 0xa0 + i);
+  const requestPlain = JSON.stringify({ v: 2, suites: ['hybrid-768', 'hybrid-1024'], pk: 'AAECAw==' });
+  const responsePlain = JSON.stringify({ v: 2, suite: 'hybrid-768', sid: 'AAECAwQFBgcICQoLDA0ODw', ct: 'BAUGBw==' });
+  out.open = {
+    okm: hex(okm),
+    requestPlain, requestEnvelope: hex(sealWith(okm.subarray(0, 32), requestNonce, utf8('open'), utf8(requestPlain))),
+    responsePlain, responseEnvelope: hex(sealWith(okm.subarray(32, 64), responseNonce, concat(utf8('opened'), requestNonce), utf8(responsePlain))),
+  };
+}
+
 const target = join(here, 'vectors.json');
 const text = JSON.stringify(out, null, 1) + '\n';
 

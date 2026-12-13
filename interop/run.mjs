@@ -20,7 +20,7 @@
 // Needs Node 20.19+; JDK 17+ (JAVA_HOME or PATH) for webflux/servlet; Go on PATH for go-proxy.
 // Build and server output goes to interop/build/logs/.
 import { spawn, spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createServer as createTcpServer } from 'node:net';
@@ -36,9 +36,10 @@ const GO = repo('VEILGATE_GO', 'veilgate-go');
 const win = process.platform === 'win32';
 const TOKEN = 'interop-token-0123456789abcdef0123456789';
 
-// A non-default naming profile for the second pass (SPEC.md §4, §5). Only the PLAINTEXT handshake
-// names change — the open-path segment, the call-path segment, the session header and the JSON
-// field names of /open; the crypto, the encrypted records, the `error` member and the error codes
+// A non-default naming profile for the second pass (SPEC.md §4, §5). Only names change — the
+// open-path segment, the call-path segment, the JSON field names inside the handshake envelope,
+// and the session id, which travels in a request header here and at the front of the call body in
+// the default pass; the crypto, the encrypted records, the `error` member and the error codes
 // are identical to the default pass. The open and call values are segments appended to the base
 // path (`/pq`), exactly as the defaults `/open` and `/call` are. Client and server are given this
 // same profile; the pass proves they agree on the renamed wire.
@@ -139,15 +140,22 @@ function tail(file, lines = 30) {
 // ------------------------------------------------------------------ downstream
 // An ordinary JSON API that records exactly what reached it. Shared by all targets.
 const seen = [];
+const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
+/** A download that is not text: a PNG signature, then bytes that are not valid UTF-8. */
+const FILE = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xd8, 0x00, 0x80]), randomBytes(40_000)]);
 const downstream = createServer((req, res) => {
   const chunks = [];
   req.on('data', (c) => chunks.push(c));
   req.on('end', () => {
-    const body = Buffer.concat(chunks).toString();
-    seen.push({ method: req.method, url: req.url, headers: req.headers, body });
+    const raw = Buffer.concat(chunks);
+    const body = raw.toString();
+    seen.push({ method: req.method, url: req.url, headers: req.headers, body, rawBody: raw });
     const url = new URL(req.url, 'http://x');
     const send = (status, obj, type = 'application/json') => { res.writeHead(status, { 'Content-Type': type }); res.end(typeof obj === 'string' ? obj : JSON.stringify(obj)); };
     if (url.pathname === '/api/echo') return send(200, { method: req.method, query: url.search, auth: req.headers.authorization || null, contentType: req.headers['content-type'] || null, body: body ? JSON.parse(body) : null });
+    if (url.pathname === '/api/file') { res.writeHead(200, { 'Content-Type': 'image/png' }); return res.end(FILE); }
+    if (url.pathname === '/api/upload') return send(200, { type: req.headers['content-type'] || null, length: raw.length, sha: sha(raw) });
+    if (url.pathname === '/api/rows') return send(200, { rows: Array.from({ length: 300 }, (_, i) => ({ id: i, note: 'the same words again and again' })) });
     if (url.pathname === '/api/text') return send(200, 'plain 텍스트', 'text/plain; charset=utf-8');
     if (url.pathname === '/api/empty') { res.writeHead(204); return res.end(); }
     if (url.pathname === '/api/secret') return send(200, { secret: 'pineapple' });
@@ -161,7 +169,7 @@ const downstream = createServer((req, res) => {
 //   prepare()              build what is needed; throw Skip when the implementation cannot be exercised
 //   serve(name, config)    start one server on config.port in front of `downstreamUrl`; returns
 //                          { proc, base, probe? } (base = where the client connects)
-// config = { protectedPaths?: string[], maxFailures?: number, minLevel?: 3 | 5 }
+// config = { protectedPaths?: string[], maxFailures?: number, minLevel?: 3 | 5, compress?: string[] }
 let downstreamUrl;
 
 function javaBinary() {
@@ -200,6 +208,7 @@ function springTarget({ app, module, marker, mainClass }) {
       if (config.protectedPaths) args.push(`--veilgate.protected-paths=${config.protectedPaths.join(',')}`);
       if (config.maxFailures) args.push(`--veilgate.lockout.max-failures=${config.maxFailures}`);
       if (config.minLevel) args.push(`--veilgate.min-level=${config.minLevel}`);
+      if (config.compress) args.push(`--veilgate.compress=${config.compress.join(',')}`);
       if (config.custom) {
         const c = config.custom;
         args.push(`--veilgate.open-path=${c.openPath}`, `--veilgate.call-path=${c.callPath}`, `--veilgate.session-header=${c.sessionHeader}`);
@@ -224,6 +233,7 @@ function nodeTarget(mode, needs) {
       if (config.protectedPaths) args.push(`--protected-paths=${config.protectedPaths.join(',')}`);
       if (config.maxFailures) args.push(`--max-failures=${config.maxFailures}`);
       if (config.minLevel) args.push(`--min-level=${config.minLevel}`);
+      if (config.compress) args.push(`--compress=${config.compress.join(',')}`);
       if (config.custom) {
         const c = config.custom;
         args.push(`--open-path=${c.openPath}`, `--call-path=${c.callPath}`, `--session-header=${c.sessionHeader}`, `--fields=${fieldsArg(c.fields)}`);
@@ -288,8 +298,8 @@ function goProxyTarget() {
         const path = req.url.split('?')[0];
         if (path === '/pq' || path.startsWith('/pq/')) return pass(req, res, proxyUrl, { 'x-forwarded-for': req.socket.remoteAddress });
         if (isProtected(path) && req.headers[INTERNAL] !== secret) {
-          res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-          return res.end(JSON.stringify({ error: 'tunnel_required' }));
+          res.writeHead(403, { 'Content-Length': '0', 'Cache-Control': 'no-store' });   // no body: nothing says why
+          return res.end();
         }
         return pass(req, res, downstreamUrl);
       });
@@ -300,6 +310,7 @@ function goProxyTarget() {
       const args = ['-listen', `127.0.0.1:${config.port}`, '-upstream', base];
       if (config.maxFailures) args.push('-lockout-max-failures', String(config.maxFailures));
       if (config.minLevel) args.push('-min-level', String(config.minLevel));
+      if (config.compress) args.push('-compress', config.compress.join(','));
       const env = { VEILGATE_TOKEN: TOKEN, VEILGATE_INTERNAL_SECRET: secret };
       if (config.custom) {
         const c = config.custom;
@@ -336,7 +347,9 @@ async function conformance(label, gw, gw5, { VeilgateTunnel, VeilgateError }, pr
   // pass `profile` is empty, so these are all undefined and the client uses the protocol defaults.
   const naming = { openPath: profile.openPath, callPath: profile.callPath, sessionHeader: profile.sessionHeader, fields: profile.fields };
   const callSeg = profile.callPath || '/call';
-  const sessionHeader = profile.sessionHeader || 'X-PQ-Session';
+  // Where the session id travels: a request header in the custom profile, the first 16 bytes of the call body by default.
+  const sessionHeader = profile.sessionHeader || '';
+  const recordAt = sessionHeader ? 0 : 16;
   async function check(name, fn) {
     total++;
     try { await fn(); console.log(`  ok   ${name}`); } catch (e) { failed++; console.log(`  FAIL ${name}\n       ${e.stack || e}`); }
@@ -370,7 +383,7 @@ async function conformance(label, gw, gw5, { VeilgateTunnel, VeilgateError }, pr
       assert.match(String(teapot.headers['content-type']), /^application\/json/);
       assert.equal((await t.call('GET', '/nowhere')).status, 404);     // no route: still answered inside the tunnel
       const last = seen.at(-1);
-      assert.equal(last.headers['x-pq-session'], undefined, 'tunnel header must not reach the downstream');
+      if (sessionHeader) assert.equal(last.headers[sessionHeader.toLowerCase()], undefined, 'tunnel header must not reach the downstream');
     });
   }
 
@@ -393,12 +406,51 @@ async function conformance(label, gw, gw5, { VeilgateTunnel, VeilgateError }, pr
   await check('nothing readable on the wire', async () => {
     const all = Buffer.concat(wire).toString('latin1');
     for (const s of [TOKEN, '/api/echo', 'jwt-abc', 'greeting', 'teapot', 'Authorization', 'trace-3f9a-brew']) assert.ok(!all.includes(s), `"${s}" leaked`);
+    // The handshake is sealed as well: no suite id, no field name of either profile.
+    for (const s of ['hybrid-', 'suites', '"pk"', '"sid"', ...Object.values(profile.fields || {}).map((f) => `"${f}"`)]) assert.ok(!all.includes(s), `handshake shows ${s}`);
+    if (!sessionHeader) assert.ok(!/x-pq-session/i.test(all), 'no session header by default');
+  });
+
+  await check('files: a download arrives byte for byte, uploads reach the downstream unchanged', async () => {
+    const t = tunnel(gw);
+    const got = await t.call('GET', '/api/file');
+    assert.ok(got.body instanceof Uint8Array, 'a binary response is bytes');
+    assert.equal(sha(got.body), sha(FILE));
+    assert.equal(got.headers['content-type'], 'image/png');
+
+    const file = randomBytes(300_000);
+    const raw = await t.call('PUT', '/api/upload', file, { headers: { 'Content-Type': 'application/zip' } });
+    assert.deepEqual(raw.body, { type: 'application/zip', length: file.length, sha: sha(file) });
+
+    const form = new FormData();
+    form.append('title', '보고서');
+    form.append('file', new Blob([file], { type: 'application/pdf' }), 'report.pdf');
+    const multi = await t.call('POST', '/api/upload', form);
+    assert.match(multi.body.type, /^multipart\/form-data; boundary=/);
+    const sent = seen.at(-1).rawBody;
+    assert.ok(sent.includes(file), 'the file is inside the multipart body, unchanged');
+    assert.ok(sent.includes(Buffer.from('보고서')), 'and so is the text field');
+
+    // The same through the standard fetch interface.
+    const res = await t.fetch('/api/file');
+    assert.equal(res.headers.get('content-type'), 'image/png');
+    assert.equal(sha(Buffer.from(await res.arrayBuffer())), sha(FILE));
+  });
+
+  await check('a declared path is compressed before it is sealed, and reads the same', async () => {
+    const sizes = [];
+    const t = new VeilgateTunnel({ baseUrl: `${gw}/pq`, getToken: () => TOKEN, ...naming,
+      transport: async (url, init) => { const res = await fetch(url, init); sizes.push(Number(res.headers.get('content-length'))); return res; } });
+    const rows = await t.get('/api/rows');
+    assert.equal(rows.rows.length, 300);
+    assert.equal(rows.rows[299].note, 'the same words again and again');
+    assert.ok(sizes.at(-1) < 4096, `compressed record is ${sizes.at(-1)} bytes of ${JSON.stringify(rows).length}`);
   });
 
   await check('protected path: refused in plaintext, served through the tunnel', async () => {
     const plain = await fetch(`${gw}/api/secret`);
     assert.equal(plain.status, 403);
-    assert.deepEqual(await plain.json(), { error: 'tunnel_required' });
+    assert.equal(await plain.text(), '', 'the refusal says nothing');
     assert.deepEqual(await tunnel(gw).get('/api/secret'), { secret: 'pineapple' });
     assert.equal((await fetch(`${gw}/api/echo`)).status, 200);        // unprotected routes still work in plaintext
   });
@@ -411,17 +463,21 @@ async function conformance(label, gw, gw5, { VeilgateTunnel, VeilgateError }, pr
     const replay = await fetch(url, init);
     assert.equal(replay.status, 409);
     assert.deepEqual(await replay.json(), { error: 'pq_replay' });
-    const bent = Uint8Array.from(init.body); bent[12] ^= 1;
+    const bent = Uint8Array.from(init.body); bent[recordAt + 12] ^= 1;
     const tampered = await fetch(url, { ...init, body: bent });
     assert.equal(tampered.status, 401);
-    assert.equal((await fetch(url, { ...init, headers: { ...init.headers, [sessionHeader]: 'nope' } })).status, 401);
+    // An unknown session: named in the header, or in the first bytes of the body.
+    const stranger = Uint8Array.from(init.body); stranger[0] ^= 1;
+    const unknown = sessionHeader ? { ...init, headers: { ...init.headers, [sessionHeader]: 'nope' } } : { ...init, body: stranger };
+    assert.equal((await fetch(url, unknown)).status, 401);
   });
 
   await check('wrong token cannot open the tunnel, and repeated failures lock the client out', async () => {
     const bad = () => new VeilgateTunnel({ baseUrl: `${gw}/pq`, getToken: () => 'wrong-token', ...naming });
     // one failure was already counted by the tampered record above; max-failures=3
-    await assert.rejects(bad().get('/api/echo'), (e) => e.status === 401);
-    await assert.rejects(bad().get('/api/echo'), (e) => e.status === 401);
+    // The handshake is sealed with the token, so a wrong one is refused there, before any session exists.
+    await assert.rejects(bad().get('/api/echo'), (e) => e.status === 401 && e.code === 'unauthorized');
+    await assert.rejects(bad().get('/api/echo'), (e) => e.status === 401 && e.code === 'unauthorized');
     await assert.rejects(bad().get('/api/echo'), (e) => e.status === 429 && e.code === 'locked');
   });
 
@@ -494,7 +550,7 @@ try {
     try {
       if (profile && !clientCustom) throw new Skip(clientSkip);
       const [port, port5] = [await freePort(), await freePort()];
-      const s = await target.serve(`${tag}-server`, { port, protectedPaths: ['/api/secret'], maxFailures: 3, custom: profile });
+      const s = await target.serve(`${tag}-server`, { port, protectedPaths: ['/api/secret'], maxFailures: 3, compress: ['/api/rows'], custom: profile });
       const s5 = await target.serve(`${tag}-server-level5`, { port: port5, minLevel: 5, custom: profile });
       const [gw, gw5] = await Promise.all([ready(s), ready(s5)]);
       console.log(`  servers up: ${gw} and ${gw5}`);
