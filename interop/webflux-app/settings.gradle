@@ -1,0 +1,6 @@
+rootProject.name = 'veilgate-interop-webflux-app'
+// Build against the veilgate-java sources (io.github.veilgate-io:veilgate-webflux is substituted
+// by the included build). interop/run.mjs passes -PveilgateJava=<path>; the default is the sibling
+// checkout next to this repository.
+def veilgateJava = providers.gradleProperty('veilgateJava').orNull ?: System.getenv('VEILGATE_JAVA') ?: '../../../veilgate-java'
+includeBuild veilgateJava

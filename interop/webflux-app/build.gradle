@@ -1,0 +1,25 @@
+// A real Spring Cloud Gateway with the Veilgate WebFilter in front of a plain downstream API.
+// Used only by interop/run.mjs (target "webflux") to prove the JS client and veilgate-webflux interoperate.
+plugins {
+    id 'java'
+    id 'application'
+}
+
+ext {
+    bootVersion = findProperty('bootVersion') ?: '3.5.16'
+    cloudVersion = findProperty('cloudVersion') ?: '2025.0.3'
+}
+
+// No pinned toolchain: runs on the JDK that starts Gradle (17 or newer).
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8'; options.compilerArgs << '-parameters' }
+
+repositories { mavenCentral() }
+
+dependencies {
+    implementation platform("org.springframework.boot:spring-boot-dependencies:${bootVersion}")
+    implementation platform("org.springframework.cloud:spring-cloud-dependencies:${cloudVersion}")
+    implementation 'io.github.veilgate-io:veilgate-webflux:0.1.0'
+    implementation 'org.springframework.cloud:spring-cloud-starter-gateway-server-webflux'
+}
+
+application { mainClass = 'io.veilgate.interop.GatewayApp' }

@@ -1,0 +1,75 @@
+name: interop
+
+# The reference client against a real server of every implementation, plus a check that the
+# committed known-answer vectors are what the reference code generates.
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '17 5 * * 1'      # Mondays 05:17 UTC: catches drift in the implementation repositories
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: interop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  interop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      # Layout: spec/, veilgate-js/, veilgate-java/ and veilgate-go/ side by side, which is what
+      # vectors/gen-vectors.mjs and interop/run.mjs expect by default (VEILGATE_JS, VEILGATE_JAVA
+      # and VEILGATE_GO override it).
+      - uses: actions/checkout@v4
+        with:
+          path: spec
+      - uses: actions/checkout@v4
+        with:
+          repository: veilgate-io/veilgate-js
+          path: veilgate-js
+      - uses: actions/checkout@v4
+        with:
+          repository: veilgate-io/veilgate-java
+          path: veilgate-java
+      - uses: actions/checkout@v4
+        with:
+          repository: veilgate-io/veilgate-go
+          path: veilgate-go
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: veilgate-go/go.mod
+          cache: false          # veilgate-go has no third-party modules, so there is no go.sum to key on
+
+      - name: Install veilgate-js
+        working-directory: veilgate-js
+        run: npm ci
+
+      - name: Known-answer vectors match the reference implementation
+        working-directory: spec
+        run: node vectors/gen-vectors.mjs --check
+
+      # --strict: with every implementation checked out and every toolchain installed, a target
+      # that is skipped (missing, or does not build) is a failure here.
+      - name: Live interoperability, all targets
+        working-directory: spec
+        run: node interop/run.mjs all --strict
+
+      - name: Upload build and server logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: interop-logs
+          path: spec/interop/build/logs/
+          if-no-files-found: ignore
