@@ -2,6 +2,7 @@
 //
 //   node interop/node-app/app.mjs --mode=express|nestjs --port=N --downstream=http://127.0.0.1:M
 //        --token=... [--protected-paths=/a,/b/**] [--max-failures=N] [--min-level=3|5]
+//        [--open-path=/s] [--call-path=/c] [--session-header=X-Ctx] [--fields=v:ver,suites:algs,...]
 //
 // --mode=express  Express with the @veilgate-io/server middleware          (target "node")
 // --mode=nestjs   NestJS on the Express platform with @veilgate-io/nestjs   (target "nestjs")
@@ -27,6 +28,11 @@ const options = { token: arg.token };
 if (arg['protected-paths']) options.protectedPaths = arg['protected-paths'].split(',');
 if (arg['max-failures']) options.lockout = { maxFailures: Number(arg['max-failures']) };
 if (arg['min-level']) options.minLevel = Number(arg['min-level']);
+// Transport-cosmetic handshake naming (SPEC.md §4, §5); crypto and records are unchanged.
+if (arg['open-path']) options.openPath = arg['open-path'];
+if (arg['call-path']) options.callPath = arg['call-path'];
+if (arg['session-header']) options.sessionHeader = arg['session-header'];
+if (arg['fields']) options.fields = Object.fromEntries(arg['fields'].split(',').map((p) => p.split(':')));
 
 const load = (pkg, file = 'index.js') => import(pathToFileURL(join(JS, 'packages', pkg, 'src', file)).href);
 
@@ -43,8 +49,9 @@ async function relay(req, res) {
     for (const [name, value] of Object.entries(req.headers)) if (!HOP.has(name)) headers[name] = Array.isArray(value) ? value.join(', ') : value;
     const answer = await fetch(downstream + (req.originalUrl ?? req.url), { method: req.method, headers, body: body.length ? body : undefined });
     const bytes = Buffer.from(await answer.arrayBuffer());
-    const type = answer.headers.get('content-type');
-    res.writeHead(answer.status, type ? { 'Content-Type': type } : {});
+    const out = {};
+    for (const name of ['content-type', 'x-trace']) if (answer.headers.get(name)) out[name] = answer.headers.get(name);
+    res.writeHead(answer.status, out);
     res.end(bytes);
   } catch (e) {
     res.writeHead(502, { 'Content-Type': 'application/json' });

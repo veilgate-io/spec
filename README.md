@@ -81,20 +81,31 @@ node interop/run.mjs all --strict       # a skipped target counts as a failure (
 | `nestjs` | `@veilgate-io/nestjs` in a NestJS application ([`interop/node-app`](./interop/node-app)) |
 | `go-proxy` | `veilgate-proxy` behind a web server, as it is deployed |
 
-Each target is started twice (default policy, and minimum level 5) on free ports, in front of one
-plain HTTP service that knows nothing about Veilgate, and must pass the eight checks listed in
-[SPEC.md §9.2](./SPEC.md#92-live-interoperability-interop). The runner prints one line per check
-and a summary:
+Each target is held to the eight checks listed in
+[SPEC.md §9.2](./SPEC.md#92-live-interoperability-interop), run as two passes:
+
+- `<target>` — the protocol defaults; two servers on free ports (default policy, and minimum
+  level 5), in front of one plain HTTP service that knows nothing about Veilgate.
+- `<target>-custom` — the same checks with a non-default naming profile ([SPEC.md §4.5](./SPEC.md):
+  a renamed open path, call path, session header and handshake fields) configured identically on
+  the client and the server, proving the two sides agree on the renamed wire.
+
+The runner prints one line per check and a summary:
 
 ```
 == summary
-  webflux   PASSED  8/8 checks
-  servlet   SKIPPED: no JDK found (set JAVA_HOME to a JDK 17 or newer)
-  node      PASSED  8/8 checks
+  webflux         PASSED  8/8 checks
+  webflux-custom  PASSED  8/8 checks
+  servlet         SKIPPED: no JDK found (set JAVA_HOME to a JDK 17 or newer)
+  servlet-custom  SKIPPED: no JDK found (set JAVA_HOME to a JDK 17 or newer)
+  node            PASSED  8/8 checks
+  node-custom     PASSED  8/8 checks
 ```
 
 A target whose implementation is missing or does not build is reported as `SKIPPED` with the
-reason and does not fail the run unless `--strict` is given. Every process the runner starts is
+reason and does not fail the run unless `--strict` is given. The custom pass is also skipped (not
+failed) when the client or that server does not yet honour the configurable names, so the defaults
+keep passing while an implementation is still adding them. Every process the runner starts is
 stopped again, also when a check fails or the run is interrupted. Build and server output is
 written to `interop/build/logs/`.
 

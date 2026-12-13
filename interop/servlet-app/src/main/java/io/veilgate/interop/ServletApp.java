@@ -59,6 +59,7 @@ public class ServletApp {
         HttpResponse<byte[]> in = http.send(out.build(), HttpResponse.BodyHandlers.ofByteArray());
         ResponseEntity.BodyBuilder response = ResponseEntity.status(in.statusCode());
         in.headers().firstValue(HttpHeaders.CONTENT_TYPE).ifPresent(type -> response.header(HttpHeaders.CONTENT_TYPE, type));
+        in.headers().firstValue("X-Trace").ifPresent(trace -> response.header("X-Trace", trace));
         return in.body().length == 0 ? response.build() : response.body(in.body());
     }
 }

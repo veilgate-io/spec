@@ -29,7 +29,9 @@ Terms:
 - **inner request / response**: the HTTP exchange described by the plaintext of a record.
 - **token**: a secret shared by client and server out of band. It is never transmitted.
 - **base path**: the path prefix of the two tunnel endpoints. Default `/pq`; configurable on both
-  sides. This document writes the endpoints as `/pq/hello` and `/pq/call`.
+  sides. This document writes the endpoints as `/pq/open` and `/pq/call`. The path segments after
+  the base path, the session header and the handshake field names are configurable too and are
+  transport-cosmetic (§4.5); this document uses the defaults throughout.
 
 ## 1. Cipher suites
 
@@ -109,7 +111,15 @@ nonce  = 0x00 0x00 0x00 0x00 ‖ counter(8)            (12 bytes)
 - The plaintext is a JSON object, encoded as UTF-8 (§5).
 - The overhead of a record over its plaintext is 24 bytes.
 
-## 4. Handshake: `POST /pq/hello`
+**Padding.** A sender SHOULD pad the plaintext of a record with trailing spaces (0x20) so that
+its length is a multiple of a padding block (reference default: 256 bytes). The plaintext is then
+still a JSON text (RFC 8259 §2 allows whitespace after the value), and a receiver MUST accept
+whitespace after the JSON object. With padding, the length of a record shows only which block the
+message falls in, not its exact size. Padding is chosen by the sender alone: the two directions
+need not use the same block, and a block of 0 disables it. Padding counts towards the maximum
+record size (§5.2 step 5).
+
+## 4. Handshake: `POST /pq/open`
 
 ### 4.1 Request
 
@@ -124,6 +134,8 @@ nonce  = 0x00 0x00 0x00 0x00 ‖ counter(8)            (12 bytes)
   reuse it. Because suites differ in public key length, the client sends a key for its first
   preference only; a server that wants another suite asks for it (§4.3).
 - The request body MUST NOT exceed 16 KiB.
+- The member names `v`, `suites` and `pk` shown here are the defaults; a deployment MAY rename them
+  (§4.5). The names apply only to this plaintext request and the response of §4.2.
 
 ### 4.2 Response
 
@@ -162,8 +174,8 @@ On `426 { "error": "suite_required", "suite": S }` the client:
 - MUST abandon the handshake if `S` is not in the list of suites it was configured to accept. The
   server cannot change client policy.
 - Otherwise moves `S` to the front of its list, generates a key pair for `S` and sends a new
-  `/pq/hello`. A client MUST bound the number of renegotiations (the reference client gives up
-  after four `/pq/hello` requests).
+  `/pq/open`. A client MUST bound the number of renegotiations (the reference client gives up
+  after four `/pq/open` requests).
 
 ### 4.4 Status codes
 
@@ -175,9 +187,52 @@ On `426 { "error": "suite_required", "suite": S }` the client:
 | 413 | `too_large` | body larger than 16 KiB | fail |
 | 426 | `suite_required` | the server requires the suite named in `suite` | renegotiate if allowed, else fail |
 | 429 | `locked` | client locked out (§7.3) | fail; retry later |
+| 429 | `rate_limited` | too many handshakes from this client (§7.4) | fail; retry later |
 
 Error responses are JSON objects `{ "error": "<code>" }` (plus `suite` for `426`) and are not
 encrypted. The server SHOULD send `Cache-Control: no-store` on every response of both endpoints.
+
+### 4.5 Configurable names
+
+The plaintext surface of the protocol — the two endpoint paths, the header that carries the
+session id, and the member names of the handshake JSON — is configurable. A deployment MAY change
+any of the following; each has a default, and the defaults are what this document, the known-answer
+vectors (§9.1) and the interop tests (§9.2) use.
+
+| setting | default | what it names |
+|---|---|---|
+| open path segment | `/open` | the handshake endpoint, appended to the base path (`/pq/open`) |
+| call path segment | `/call` | the encrypted-call endpoint, appended to the base path (`/pq/call`) |
+| channel path segment | `/ws` | the WebSocket endpoint, appended to the base path (`/pq/ws`, §13) |
+| session header | `X-PQ-Session` | the request header that carries `sid` on the call endpoint (§5.1); matched case-insensitively |
+| handshake field names | `v`, `suites`, `suite`, `pk`, `sid`, `ct` | the member names of the `/open` request (§4.1) and response (§4.2) and of the `426` body (§4.3) |
+
+These settings are **transport-cosmetic**. Renaming the path segments and strings changes nothing
+about the bytes that carry secrets; it only varies the fixed paths and strings an observer of the
+outer traffic would otherwise use to fingerprint Veilgate. What protects the data is the crypto
+(§1–§3), the token (§2) and the TLS underneath (§8) — none of which these names touch. An
+implementation MUST NOT treat a non-default name as a security measure.
+
+Rules:
+
+- **Client and server MUST share the same settings.** They are not negotiated: a client that sends
+  its handshake to `/pq/open` reaches a server that serves `/pq/open`, and a server that renamed
+  `pk` to `key` reads `key` only from a client that wrote `key`. A mismatch looks to each side like
+  an ordinary failure — the handshake path is unrouted (`404`), a renamed field is absent
+  (`400 bad_request`), or the session header is missing (`401 pq_session`). Two sides that both use
+  the defaults always interoperate.
+- The scope of the field-name map is exactly the three plaintext JSON bodies above. It does **not**
+  reach anything else.
+
+The following are **fixed** and MUST NOT be renamed or otherwise made configurable:
+
+- the `error` member of every error body (§4.4, §11) and every error code string;
+- the record layout (§3) and everything sealed inside a record, including the inner-request members
+  `m`, `p`, `b`, `h` and the inner-response members `s`, `b`, `h` (§5), and the channel
+  messages (§13);
+- the cipher suites, key schedule and record protection (§1–§3).
+
+The wire version value stays `1`: only the *name* of the `v` member may change, never its value.
 
 ## 5. Encrypted call: `POST /pq/call`
 
@@ -189,6 +244,9 @@ Outer request:
 header  X-PQ-Session: <sid>
 body    record, sealed with c2s, AAD = "req"                       (3 bytes, ASCII)
 ```
+
+`X-PQ-Session` is the default session header and MAY be renamed (§4.5); the AAD, the record and the
+inner request below are fixed.
 
 Plaintext of the request record (the inner request):
 
@@ -214,7 +272,7 @@ body    record, sealed with s2c, AAD = "res" ‖ requestCounter(8)   (11 bytes)
 Plaintext of the response record (the inner response):
 
 ```json
-{ "s": 200, "b": { "any": "JSON value" } }
+{ "s": 200, "b": { "any": "JSON value" }, "h": { "content-type": "application/json", "x-request-id": "7f3a" } }
 ```
 
 - `s` is the status code of the inner response.
@@ -226,6 +284,16 @@ Plaintext of the response record (the inner response):
   answer to another. The client MUST open the response with the counter of the request it sent,
   and MUST treat a response that does not open as a failure of the call, never as data.
 - The response record carries its own counter from the server → client sequence of the session.
+- `h` (optional) carries the headers of the inner response: an object of lower-case name → string,
+  or → array of strings for a header sent more than once. A client that does not know `h` ignores
+  it.
+- The server MUST NOT copy a header of the inner response to the outer response, except the headers
+  named by its *outer header list* and the CORS headers (`Vary`, `Access-Control-*`). The default
+  list is `Set-Cookie`, because a browser stores a cookie only from a real response header. A
+  deployment that does not use cookies SHOULD set the list to empty, so that no header of the
+  application is visible outside the record.
+- `Content-Length`, `Transfer-Encoding`, `Content-Encoding`, `Connection`, `Keep-Alive` and
+  `Trailer` describe the inner hop and are neither carried in `h` nor copied.
 
 ### 5.2 Server processing
 
@@ -236,7 +304,7 @@ The size check of step 5 MAY be made earlier, while the body is being read.
 |---|---|---|
 | 1 | method is `OPTIONS` | `204` (CORS preflight) |
 | 2 | method is not `POST` | `405 method_not_allowed` |
-| 3 | `X-PQ-Session` missing, empty or longer than 64 characters | `401 pq_session` |
+| 3 | the session header (default `X-PQ-Session`, §4.5) missing, empty or longer than 64 characters | `401 pq_session` |
 | 4 | client locked out (§7.3) | `429 locked` |
 | 5 | body longer than the maximum inner body size + 24 bytes (default maximum: 1 MiB) | `413 too_large` |
 | 6 | no live session with this `sid` | `401 pq_session` |
@@ -249,6 +317,8 @@ The size check of step 5 MAY be made earlier, while the body is being read.
 - Step 8: the record failed authentication, which means a wrong token or a modified record. The
   server MUST count one failure against the client (§7.3) and, if the session has never accepted a
   record, MUST delete the session.
+- Step 8 during a token rotation (§7.5): the record is tried with the key set of each accepted
+  token; step 8 applies only when none opens it.
 - Step 9 comes after step 8 on purpose: only a record that authenticates consumes a counter, so an
   attacker cannot exhaust counters or advance the replay window of someone else's session.
 - Steps 3 to 9 answer with an unencrypted JSON object `{ "error": "<code>" }`. From step 10 on, the
@@ -257,15 +327,16 @@ The size check of step 5 MAY be made earlier, while the body is being read.
 Restoring the inner request (step 11):
 
 - Method, path and query string are those of `m` and `p`.
-- Headers: start from the headers of the outer request, remove `X-PQ-Session`, `Content-Length`,
-  `Content-Type`, `Transfer-Encoding` and `Accept-Encoding`, then set every header of `h`.
-  Names are case-insensitive. Members of `h` named `Host`, `Content-Length`, `Transfer-Encoding`,
-  `Connection`, `Accept-Encoding` or `X-PQ-Session` MUST be ignored, as MUST members whose value is
-  `null`, an object or an array; they describe the outer hop, not the inner request.
+- Headers: start from the headers of the outer request, remove the session header (default
+  `X-PQ-Session`, §4.5), `Content-Length`, `Content-Type`, `Transfer-Encoding` and
+  `Accept-Encoding`, then set every header of `h`. Names are case-insensitive. Members of `h` named
+  `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Accept-Encoding` or the session
+  header MUST be ignored, as MUST members whose value is `null`, an object or an array; they
+  describe the outer hop, not the inner request.
 - Body: if `b` is present and not `null`, the body is the JSON serialization of `b`,
   `Content-Length` is set accordingly, and `Content-Type` is `application/json` unless `h` set one.
   Otherwise the request has no body.
-- The application MUST receive an ordinary request. `X-PQ-Session` MUST NOT reach it.
+- The application MUST receive an ordinary request. The session header MUST NOT reach it.
 - The response of the application is buffered completely and sealed as one record. Responses that
   cannot be buffered (event streams, large downloads) are outside the scope of version 1.
 - An outcome produced by the server itself after step 9, such as no matching route (`404`) or an
@@ -275,17 +346,19 @@ Restoring the inner request (step 11):
 
 | outer response | client |
 |---|---|
-| `200` | open the record; return `s` and `b` |
+| `200` | open the record; return `s`, `b` and `h` |
 | `401 pq_session` | discard the session, perform a new handshake and resend the call as a new record |
 | `409 pq_replay` | resend the call as a new record with a new counter |
 | `401` with any other code (`unauthorized`) | discard the session and report that the token was rejected |
 | `429 locked` | report the lockout; do not retry immediately |
+| `429 rate_limited` (from the handshake) | report it; do not retry immediately |
 | anything else | report the failure |
 
 - A client MUST bound automatic retries (the reference client resends a call at most twice).
 - A resent call is always sealed again with a new counter. A client MUST NOT resend a record.
 - A client handshakes lazily, on its first call, and MUST share one handshake among calls issued
-  concurrently while no session exists.
+  concurrently while no session exists. It MAY handshake earlier (for example while a page loads)
+  so that the first call does not wait for it.
 
 ## 6. Replay protection
 
@@ -307,6 +380,9 @@ Restoring the inner request (step 11):
 - Accepting a record (§5.2 step 11 or 10) makes the session *authenticated* and sets its expiry to
   `sessionTtl` from now (default 24 h). Each accepted record renews it.
 - A record that fails to open deletes a pending session and leaves an authenticated one in place.
+- A server SHOULD end a session a fixed time after its handshake, however busy it is (reference
+  default: 24 h). The client then receives `401 pq_session` and handshakes again, which replaces
+  the keys.
 - The client keeps session keys in memory only. It MUST discard them on logout, on a `401` other
   than `pq_session`, and when the application asks it to (`reset()`). Every handshake uses a fresh
   KEM key pair, so the keys of one session reveal nothing about another.
@@ -325,9 +401,33 @@ Session keys are secrets: a shared store MUST be protected accordingly.
   another key. Behind a reverse proxy the deployment MUST configure the key so that it identifies
   the real client, or every client shares one counter.
 - Failures are counted in a window of `lockout.duration` (default 15 minutes) that starts with the
-  first failure. While the count is at or above `lockout.maxFailures` (default 10), `/pq/hello`
+  first failure. While the count is at or above `lockout.maxFailures` (default 10), `/pq/open`
   and `/pq/call` answer `429 locked` to that client. The lockout MAY be disabled by configuration.
 - Only failed record authentication counts. Replays, unknown sessions and malformed requests do not.
+
+### 7.4 Handshake limits
+
+A handshake needs no token and costs the server a KEM operation and a stored session.
+
+- A server SHOULD limit the handshakes it answers per client (the client key of §7.3). The
+  reference default is 120 per minute. A handshake over the limit is answered `429 rate_limited`
+  before any key operation. It counts nothing against the lockout.
+- A server SHOULD bound the number of pending sessions it stores and drop the oldest pending
+  session when the bound is reached (reference default: 10 000).
+
+### 7.5 Token rotation
+
+- A server MAY be configured with previous tokens in addition to the current one (the reference
+  implementations accept up to four). For each handshake it derives one key set per token. A record
+  that does not open with the keys of the current token is tried with the keys of each previous
+  token, in order; the first set that opens it becomes the keys of the session and the others are
+  discarded. The client is unchanged: it holds one token.
+- To rotate: add the old token to the previous tokens and set the new one as current; move the
+  clients to the new token; remove the old token.
+- Tokens SHOULD carry at least 128 bits of entropy. An attacker who sits in the middle of a
+  handshake learns the KEM secret of the session he negotiates with the client and can then test
+  token guesses offline against the client's first record. A token that cannot be guessed makes
+  that search pointless.
 
 ## 8. Security boundaries
 
@@ -393,7 +493,8 @@ target MUST pass the same checks:
 
 1. `hybrid-768` first: method, path, query string, headers and JSON body are restored exactly;
    JSON, text, empty (`204`), error (`418`) and unrouted (`404`) responses come back intact; the
-   session header does not reach the application.
+   session header does not reach the application; the application's response headers arrive
+   inside the record and are not visible on the outer response.
 2. The same with `hybrid-1024` first.
 3. 25 concurrent calls share one handshake and each receives its own response.
 4. A server with minimum level 5 makes a client that prefers `hybrid-768` renegotiate to
@@ -404,6 +505,12 @@ target MUST pass the same checks:
 7. A replayed record is refused with `409 pq_replay`; a modified record and an unknown session
    with `401`.
 8. A client with the wrong token is refused with `401`, and repeated failures lead to `429 locked`.
+
+The runner applies this whole list twice to each target: once with the default names, and once
+with a non-default naming profile (§4.5) — a renamed open path, call path, session header and a
+full set of renamed handshake fields — configured identically on the client and the server. The
+second pass proves that a conforming client and server agree on the renamed wire; it exercises no
+new protocol behaviour, since the names are transport-cosmetic.
 
 ## 10. Deployment
 
@@ -450,7 +557,7 @@ environments with and without Veilgate.
 - **Client, disabled:** the client performs no handshake and sends every call as an ordinary HTTP
   request (method, path, headers and JSON body as given), returning results in the same shape as
   tunnelled calls. It does not need a token.
-- **Server, disabled:** the server exposes no endpoints: requests to `/pq/hello` and `/pq/call`
+- **Server, disabled:** the server exposes no endpoints: requests to `/pq/open` and `/pq/call`
   are not handled by Veilgate and are answered by whatever else serves those paths, normally
   `404`. It does not enforce protected paths: they are reachable in plaintext. It does not need a
   token.
@@ -489,7 +596,7 @@ switch both sides together.
    the limits of §8 assume TLS underneath.
 5. **Cross-origin use.** A server MAY answer the tunnel endpoints with CORS headers for configured
    origins. A preflight (`OPTIONS`) is answered `204` with `Access-Control-Allow-Methods: POST` and
-   `Access-Control-Allow-Headers: Content-Type, X-PQ-Session`.
+   `Access-Control-Allow-Headers: Content-Type, X-PQ-Session` (or the configured session header, §4.5).
 
 ## 11. Error codes
 
@@ -498,7 +605,7 @@ All codes, in one place. "Plain" responses are unencrypted JSON `{ "error": "<co
 
 | status | `error` | sent by | form | meaning | client action |
 |---|---|---|---|---|---|
-| 400 | `bad_request` | `/pq/hello` | plain | malformed body, `v` ≠ 1, `suites` not an array, wrong `pk` length | fail |
+| 400 | `bad_request` | `/pq/open` | plain | malformed body, `v` ≠ 1, `suites` not an array, wrong `pk` length | fail |
 | 400 | `bad_request` | `/pq/call` | plain | record shorter than 24 bytes | fail |
 | 400 | `bad_request` | `/pq/call` | sealed | inner request invalid: not a JSON object, method not allowed, bad `p` | returned to the caller as inner status 400 |
 | 401 | `pq_session` | `/pq/call` | plain | session header missing or malformed; session unknown or expired | new handshake, resend as a new record |
@@ -506,9 +613,12 @@ All codes, in one place. "Plain" responses are unencrypted JSON `{ "error": "<co
 | 403 | `tunnel_required` | protected paths | plain | plaintext request to a tunnel-only path (§10.3) | send it through the tunnel |
 | 405 | `method_not_allowed` | both endpoints | plain | method other than `POST` or `OPTIONS` | fail |
 | 409 | `pq_replay` | `/pq/call` | plain | counter already accepted or below the replay floor | resend as a new record |
-| 413 | `too_large` | both endpoints | plain | `/pq/hello` body over 16 KiB; `/pq/call` body over the configured maximum + 24 bytes | fail |
-| 426 | `suite_required` | `/pq/hello` | plain, with `suite` | the server requires the named suite | renegotiate if the client allows the suite, else fail |
+| 413 | `too_large` | both endpoints | plain | `/pq/open` body over 16 KiB; `/pq/call` body over the configured maximum + 24 bytes | fail |
+| 426 | `suite_required` | `/pq/open` | plain, with `suite` | the server requires the named suite | renegotiate if the client allows the suite, else fail |
 | 429 | `locked` | both endpoints | plain | too many failed records from this client (§7.3) | fail; retry after the lockout |
+| 429 | `rate_limited` | `/pq/open` | plain | too many handshakes from this client (§7.4) | fail; retry later |
+
+The close codes of a channel are listed in §13.4.
 
 - A server MUST NOT use these codes with another meaning. It MAY answer an internal failure of its
   own with a `5xx` status and an implementation-specific code; clients treat any status not listed
@@ -529,7 +639,87 @@ All codes, in one place. "Plain" responses are unencrypted JSON `{ "error": "<co
 | server | [veilgate-go](https://github.com/veilgate-io/veilgate-go) | Go module `github.com/veilgate-io/veilgate-go` (`net/http` middleware) | in-process middleware |
 | server | veilgate-go | `cmd/veilgate-proxy` | standalone proxy behind a web server |
 
+Channels (§13) are implemented by `@veilgate-io/client`, `@veilgate-io/server`,
+`veilgate-servlet` and `veilgate-webflux`. `veilgate-go` and `veilgate-proxy` do not serve them yet.
+
 `@veilgate-io/core` together with `@veilgate-io/client` is the reference implementation: the vectors of
 §9.1 are generated from it and the live test of §9.2 uses it as the client. Where this document
 and the reference implementation disagree, that is a defect in one of them and is to be reported
 against this repository.
+
+## 13. Channels: WebSocket through the tunnel
+
+A channel is one WebSocket between client and server that carries one application WebSocket.
+Endpoint: `GET /pq/ws` with a WebSocket upgrade (the segment is configurable, §4.5). All outer messages are binary.
+
+### 13.1 Keys
+
+```
+okm = HKDF-SHA256(ikm = chan, salt = sn ‖ cn, info = "veilgate v1 ws", length = 64)
+wc2s = okm[0..32)     channel record key, client → server
+ws2c = okm[32..64)    channel record key, server → client
+```
+
+- `chan` is the third key of the session (§2). `sn` and `cn` are 16 random bytes chosen by the
+  server and the client for this connection. Both MUST be fresh for every connection.
+- Channel records use the record format of §3 with AAD `"wsc"` (client → server) and `"wss"`
+  (server → client). In each direction the first record has counter 1 and every record carries
+  exactly the previous counter plus 1. A record with any other counter, or one that does not
+  open, MUST end the connection.
+
+### 13.2 Opening
+
+1. The server accepts the upgrade and sends `sn` (16 bytes).
+2. The client sends `cn(16) ‖ sidLength(1) ‖ sid ‖ record`, where `record` (counter 1) seals the
+   JSON object `{ "p": "/chat?room=1", "h": { … }, "pr": ["proto"] }`: path and query of the
+   application WebSocket, optional headers (same rules as `h` in §5.1) and optional subprotocols.
+3. The server looks up the session. Locked client: close `4429`. Unknown session: close `4401`.
+   It derives the keys and opens the record (during a token rotation, with the `chan` of each key
+   set, §7.5); if it does not open it counts one failure (§7.3) and closes with `4403`.
+4. The server opens the application WebSocket named by `p` and answers with a record (counter 1)
+   sealing `{ "s": 101, "pr": "proto" }`. If the application refuses, it answers `{ "s": <status> }`
+   and closes with `4502`. A `p` that is invalid or names the channel endpoint itself: `{ "s": 400 }`
+   and close `4400`.
+
+The JSON plaintexts of steps 2 and 4 MAY be padded as in §3.
+
+### 13.3 Messages
+
+Every later record seals one frame:
+
+```
+frame = type(1) ‖ padLength(2) ‖ payload ‖ padLength × 0x00
+```
+
+| type | payload |
+|---|---|
+| 1 | a text message, UTF-8 |
+| 2 | a binary message |
+| 3 | close: `code(2) ‖ reason` (UTF-8). The receiver passes code and reason on and the outer connection is then closed with `1000` |
+
+- One application message is one record. Fragmentation, ping and pong are left to the outer
+  WebSocket and are not carried.
+- A sender SHOULD pad frames to a multiple of its padding block.
+
+### 13.4 Close codes of the outer connection
+
+| code | meaning | client |
+|---|---|---|
+| 1000 | closed after a type 3 frame | report the code and reason of that frame |
+| 4400 | malformed first message, record or frame | fail |
+| 4401 | unknown or expired session | new handshake, connect once more |
+| 4403 | the first record did not open: wrong token | discard the session; fail |
+| 4429 | client locked out | fail |
+| 4502 | the application refused or dropped the connection | fail |
+
+A channel does not renew or authenticate the session it was opened from, and it stays open when
+that session expires. Each connection has its own keys; a recorded connection cannot be replayed
+because `sn` is new every time.
+
+### 13.5 The application side
+
+How the server reaches the application WebSocket is not part of the wire protocol. The reference
+servers open an ordinary WebSocket to the application, by default to the same server over loopback,
+and relay messages in both directions, so the application's WebSocket endpoints need no changes.
+A server that enforces protected paths (§10.3) MUST let its own relayed connection through to a
+protected WebSocket path and MUST NOT accept a client's claim to be that relay.

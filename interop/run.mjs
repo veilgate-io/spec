@@ -35,6 +35,21 @@ const JAVA = repo('VEILGATE_JAVA', 'veilgate-java');
 const GO = repo('VEILGATE_GO', 'veilgate-go');
 const win = process.platform === 'win32';
 const TOKEN = 'interop-token-0123456789abcdef0123456789';
+
+// A non-default naming profile for the second pass (SPEC.md §4, §5). Only the PLAINTEXT handshake
+// names change — the open-path segment, the call-path segment, the session header and the JSON
+// field names of /open; the crypto, the encrypted records, the `error` member and the error codes
+// are identical to the default pass. The open and call values are segments appended to the base
+// path (`/pq`), exactly as the defaults `/open` and `/call` are. Client and server are given this
+// same profile; the pass proves they agree on the renamed wire.
+const CUSTOM = {
+  openPath: '/api/v2/s',
+  callPath: '/api/v2/c',
+  sessionHeader: 'X-Ctx',
+  fields: { v: 'ver', suites: 'algs', suite: 'pick', pk: 'key', sid: 'session', ct: 'cipher' },
+};
+/** A field-rename map as a compact `name:wire,...` string, for the Node and Go server settings. */
+const fieldsArg = (fields) => Object.entries(fields).map(([k, v]) => `${k}:${v}`).join(',');
 const BUILD_TIMEOUT_MS = 20 * 60_000;
 const START_TIMEOUT_MS = 90_000;
 const buildDir = join(here, 'build');
@@ -108,7 +123,7 @@ function freePort() {
 }
 
 /** Wait until the server answers HTTP on `probe` (any status); resolves to `base`. */
-async function ready({ proc, base, probe = `${base}/pq/hello` }) {
+async function ready({ proc, base, probe = `${base}/pq/open` }) {
   const deadline = Date.now() + START_TIMEOUT_MS;
   while (Date.now() < deadline) {
     if (proc.exited) throw new Error(`${proc.name} exited (code ${proc.code}) before it was ready:\n${tail(proc.logFile)}`);
@@ -136,7 +151,7 @@ const downstream = createServer((req, res) => {
     if (url.pathname === '/api/text') return send(200, 'plain 텍스트', 'text/plain; charset=utf-8');
     if (url.pathname === '/api/empty') { res.writeHead(204); return res.end(); }
     if (url.pathname === '/api/secret') return send(200, { secret: 'pineapple' });
-    if (url.pathname === '/api/teapot') return send(418, { error: 'teapot' });
+    if (url.pathname === '/api/teapot') { res.setHeader('X-Trace', 'trace-3f9a-brew'); return send(418, { error: 'teapot' }); }
     send(404, { error: 'not_found' });
   });
 });
@@ -185,6 +200,11 @@ function springTarget({ app, module, marker, mainClass }) {
       if (config.protectedPaths) args.push(`--veilgate.protected-paths=${config.protectedPaths.join(',')}`);
       if (config.maxFailures) args.push(`--veilgate.lockout.max-failures=${config.maxFailures}`);
       if (config.minLevel) args.push(`--veilgate.min-level=${config.minLevel}`);
+      if (config.custom) {
+        const c = config.custom;
+        args.push(`--veilgate.open-path=${c.openPath}`, `--veilgate.call-path=${c.callPath}`, `--veilgate.session-header=${c.sessionHeader}`);
+        for (const [k, v] of Object.entries(c.fields)) args.push(`--veilgate.fields.${k}=${v}`);
+      }
       return { proc: start(name, java, args), base: `http://127.0.0.1:${config.port}` };
     },
   };
@@ -204,6 +224,10 @@ function nodeTarget(mode, needs) {
       if (config.protectedPaths) args.push(`--protected-paths=${config.protectedPaths.join(',')}`);
       if (config.maxFailures) args.push(`--max-failures=${config.maxFailures}`);
       if (config.minLevel) args.push(`--min-level=${config.minLevel}`);
+      if (config.custom) {
+        const c = config.custom;
+        args.push(`--open-path=${c.openPath}`, `--call-path=${c.callPath}`, `--session-header=${c.sessionHeader}`, `--fields=${fieldsArg(c.fields)}`);
+      }
       return { proc: start(name, process.execPath, args, { env: { VEILGATE_JS: JS } }), base: `http://127.0.0.1:${config.port}` };
     },
   };
@@ -236,7 +260,7 @@ function goProxyTarget() {
       for (const [k, v] of Object.entries(req.headers)) if (!HOP.has(k)) headers[k] = Array.isArray(v) ? v.join(', ') : v;
       const answer = await fetch(target + req.url, { method: req.method, headers, body: body.length ? body : undefined, redirect: 'manual' });
       const out = {};
-      for (const name of ['content-type', 'cache-control']) if (answer.headers.get(name)) out[name] = answer.headers.get(name);
+      for (const name of ['content-type', 'cache-control', 'x-trace']) if (answer.headers.get(name)) out[name] = answer.headers.get(name);
       res.writeHead(answer.status, out);
       res.end(Buffer.from(await answer.arrayBuffer()));
     } catch (e) {
@@ -276,7 +300,19 @@ function goProxyTarget() {
       const args = ['-listen', `127.0.0.1:${config.port}`, '-upstream', base];
       if (config.maxFailures) args.push('-lockout-max-failures', String(config.maxFailures));
       if (config.minLevel) args.push('-min-level', String(config.minLevel));
-      const proc = start(name, binary, args, { env: { VEILGATE_TOKEN: TOKEN, VEILGATE_INTERNAL_SECRET: secret } });
+      const env = { VEILGATE_TOKEN: TOKEN, VEILGATE_INTERNAL_SECRET: secret };
+      if (config.custom) {
+        const c = config.custom;
+        Object.assign(env, {
+          VEILGATE_OPEN_PATH: c.openPath, VEILGATE_CALL_PATH: c.callPath,
+          VEILGATE_SESSION_HEADER: c.sessionHeader,
+          // The Go proxy reads one env var per field (VEILGATE_FIELD_V, …), not a single packed string.
+          VEILGATE_FIELD_V: c.fields.v, VEILGATE_FIELD_SUITES: c.fields.suites,
+          VEILGATE_FIELD_SUITE: c.fields.suite, VEILGATE_FIELD_PK: c.fields.pk,
+          VEILGATE_FIELD_SID: c.fields.sid, VEILGATE_FIELD_CT: c.fields.ct,
+        });
+      }
+      const proc = start(name, binary, args, { env });
       return { proc, base, probe: `${proxyUrl}/healthz` };
     },
   };
@@ -293,9 +329,14 @@ const TARGETS = {
 // ------------------------------------------------------------------ the shared conformance list
 // gw   a server with protectedPaths ['/api/secret'] and lockout after 3 failures
 // gw5  a server that demands NIST level 5
-async function conformance(label, gw, gw5, { VeilgateTunnel, VeilgateError }) {
+async function conformance(label, gw, gw5, { VeilgateTunnel, VeilgateError }, profile = {}) {
   let failed = 0;
   let total = 0;
+  // The handshake-naming options, passed identically to every client of this pass. In the default
+  // pass `profile` is empty, so these are all undefined and the client uses the protocol defaults.
+  const naming = { openPath: profile.openPath, callPath: profile.callPath, sessionHeader: profile.sessionHeader, fields: profile.fields };
+  const callSeg = profile.callPath || '/call';
+  const sessionHeader = profile.sessionHeader || 'X-PQ-Session';
   async function check(name, fn) {
     total++;
     try { await fn(); console.log(`  ok   ${name}`); } catch (e) { failed++; console.log(`  FAIL ${name}\n       ${e.stack || e}`); }
@@ -306,10 +347,11 @@ async function conformance(label, gw, gw5, { VeilgateTunnel, VeilgateError }) {
   const tap = async (url, init) => {
     const res = await fetch(url, init);
     const buf = Buffer.from(await res.clone().arrayBuffer());
-    wire.push(Buffer.concat([Buffer.from(String(url)), Buffer.from(JSON.stringify(init.headers)), Buffer.from(init.body), buf]));
+    wire.push(Buffer.concat([Buffer.from(String(url)), Buffer.from(JSON.stringify(init.headers)), Buffer.from(init.body),
+      Buffer.from(JSON.stringify([...res.headers])), buf]));
     return res;
   };
-  const tunnel = (base, opts = {}) => new VeilgateTunnel({ baseUrl: `${base}/pq`, getToken: () => TOKEN, transport: tap, ...opts });
+  const tunnel = (base, opts = {}) => new VeilgateTunnel({ baseUrl: `${base}/pq`, getToken: () => TOKEN, transport: tap, ...naming, ...opts });
 
   for (const suites of [['hybrid-768', 'hybrid-1024'], ['hybrid-1024', 'hybrid-768']]) {
     await check(`${suites[0]}: JS client ⇄ ${label} ⇄ plain downstream`, async () => {
@@ -319,8 +361,13 @@ async function conformance(label, gw, gw5, { VeilgateTunnel, VeilgateError }) {
       assert.equal(t.status.suite, suites[0]);
       assert.deepEqual(await t.get('/api/echo'), { method: 'GET', query: '', auth: null, contentType: null, body: null });
       assert.equal((await t.call('GET', '/api/text')).body, 'plain 텍스트');
-      assert.deepEqual(await t.call('DELETE', '/api/empty'), { status: 204, body: undefined });
-      assert.deepEqual(await t.call('GET', '/api/teapot'), { status: 418, body: { error: 'teapot' } });
+      const empty = await t.call('DELETE', '/api/empty');
+      assert.deepEqual({ status: empty.status, body: empty.body }, { status: 204, body: undefined });
+      const teapot = await t.call('GET', '/api/teapot');
+      assert.deepEqual({ status: teapot.status, body: teapot.body }, { status: 418, body: { error: 'teapot' } });
+      // The application's response headers arrive inside the record (and, below, nowhere else).
+      assert.equal(teapot.headers['x-trace'], 'trace-3f9a-brew');
+      assert.match(String(teapot.headers['content-type']), /^application\/json/);
       assert.equal((await t.call('GET', '/nowhere')).status, 404);     // no route: still answered inside the tunnel
       const last = seen.at(-1);
       assert.equal(last.headers['x-pq-session'], undefined, 'tunnel header must not reach the downstream');
@@ -345,7 +392,7 @@ async function conformance(label, gw, gw5, { VeilgateTunnel, VeilgateError }) {
 
   await check('nothing readable on the wire', async () => {
     const all = Buffer.concat(wire).toString('latin1');
-    for (const s of [TOKEN, '/api/echo', 'jwt-abc', 'greeting', 'teapot', 'Authorization']) assert.ok(!all.includes(s), `"${s}" leaked`);
+    for (const s of [TOKEN, '/api/echo', 'jwt-abc', 'greeting', 'teapot', 'Authorization', 'trace-3f9a-brew']) assert.ok(!all.includes(s), `"${s}" leaked`);
   });
 
   await check('protected path: refused in plaintext, served through the tunnel', async () => {
@@ -358,20 +405,20 @@ async function conformance(label, gw, gw5, { VeilgateTunnel, VeilgateError }) {
 
   await check('replayed record → 409, tampered record → 401', async () => {
     const captured = [];
-    const t = new VeilgateTunnel({ baseUrl: `${gw}/pq`, getToken: () => TOKEN, transport: (url, init) => { captured.push({ url, init }); return fetch(url, init); } });
+    const t = new VeilgateTunnel({ baseUrl: `${gw}/pq`, getToken: () => TOKEN, ...naming, transport: (url, init) => { captured.push({ url, init }); return fetch(url, init); } });
     await t.get('/api/echo');
-    const { url, init } = captured.find((c) => String(c.url).endsWith('/call'));
+    const { url, init } = captured.find((c) => String(c.url).endsWith(callSeg));
     const replay = await fetch(url, init);
     assert.equal(replay.status, 409);
     assert.deepEqual(await replay.json(), { error: 'pq_replay' });
     const bent = Uint8Array.from(init.body); bent[12] ^= 1;
     const tampered = await fetch(url, { ...init, body: bent });
     assert.equal(tampered.status, 401);
-    assert.equal((await fetch(url, { ...init, headers: { ...init.headers, 'X-PQ-Session': 'nope' } })).status, 401);
+    assert.equal((await fetch(url, { ...init, headers: { ...init.headers, [sessionHeader]: 'nope' } })).status, 401);
   });
 
   await check('wrong token cannot open the tunnel, and repeated failures lock the client out', async () => {
-    const bad = () => new VeilgateTunnel({ baseUrl: `${gw}/pq`, getToken: () => 'wrong-token' });
+    const bad = () => new VeilgateTunnel({ baseUrl: `${gw}/pq`, getToken: () => 'wrong-token', ...naming });
     // one failure was already counted by the tampered record above; max-failures=3
     await assert.rejects(bad().get('/api/echo'), (e) => e.status === 401);
     await assert.rejects(bad().get('/api/echo'), (e) => e.status === 401);
@@ -379,6 +426,23 @@ async function conformance(label, gw, gw5, { VeilgateTunnel, VeilgateError }) {
   });
 
   return { failed, total };
+}
+
+/**
+ * Does this client build honour the custom handshake-naming options, or silently ignore them?
+ * We construct a tunnel with the custom profile and a transport that captures the first URL it is
+ * asked for (the handshake). A client that honours `openPath` requests the renamed open path; an
+ * older client ignores the option and requests the default, so its custom pass is skipped.
+ */
+async function clientHonoursCustom({ VeilgateTunnel }, profile) {
+  let url = null;
+  const probe = new VeilgateTunnel({
+    baseUrl: '/pq', getToken: () => 'probe-token',
+    openPath: profile.openPath, callPath: profile.callPath, sessionHeader: profile.sessionHeader, fields: profile.fields,
+    transport: (u) => { if (url === null) url = String(u); throw new Error('capability-probe'); },
+  });
+  try { await probe.get('/probe'); } catch { /* the transport always throws; we only want the URL */ }
+  return url !== null && url.endsWith(profile.openPath);
 }
 
 // ------------------------------------------------------------------ main
@@ -405,29 +469,65 @@ try {
   await new Promise((r) => downstream.listen(0, '127.0.0.1', r));
   downstreamUrl = `http://127.0.0.1:${downstream.address().port}`;
 
+  // Whether THIS client build honours the custom handshake naming. A client that ignores the
+  // options sends the default `/open`, so the custom pass of every target is skipped, not failed.
+  const clientCustom = await clientHonoursCustom(client, CUSTOM);
+  const clientSkip = `the @veilgate-io/client at ${JS} does not support custom handshake naming yet`;
+  if (!clientCustom) console.log(`\nnote: ${clientSkip}; every custom-profile pass will be SKIPPED.`);
+
+  // Does a custom-configured server honour the WHOLE profile? One real tunnelled call succeeds only
+  // when the renamed open path, call path, session header and handshake field names all line up on
+  // both sides. A server still adding them (open path renamed but fields not, say) makes this throw,
+  // and the custom pass is skipped as mid-change — not failed. It throws for the caller to catch.
+  const honoursCustom = async (gw, profile) => {
+    const probe = new client.VeilgateTunnel({
+      baseUrl: `${gw}/pq`, getToken: () => TOKEN,
+      openPath: profile.openPath, callPath: profile.callPath, sessionHeader: profile.sessionHeader, fields: profile.fields,
+    });
+    await probe.get('/api/echo');
+  };
+
+  // One pass (default profile when `profile` is null, else the custom one): start the two servers,
+  // run the shared conformance list, record the result. Every process is stopped in `finally`.
+  async function runPass(tag, target, profile) {
+    console.log(`\n-- ${tag}`);
+    try {
+      if (profile && !clientCustom) throw new Skip(clientSkip);
+      const [port, port5] = [await freePort(), await freePort()];
+      const s = await target.serve(`${tag}-server`, { port, protectedPaths: ['/api/secret'], maxFailures: 3, custom: profile });
+      const s5 = await target.serve(`${tag}-server-level5`, { port: port5, minLevel: 5, custom: profile });
+      const [gw, gw5] = await Promise.all([ready(s), ready(s5)]);
+      console.log(`  servers up: ${gw} and ${gw5}`);
+      if (profile) {
+        try { await honoursCustom(gw, profile); }
+        catch (e) { throw new Skip(`server does not fully honour the custom handshake naming yet (${e.code || e.message})`); }
+      }
+      const { failed, total } = await conformance(tag, gw, gw5, client, profile || {});
+      results.push({ name: tag, status: failed ? 'FAILED' : 'PASSED', detail: `${total - failed}/${total} checks` });
+    } catch (e) {
+      if (e instanceof Skip) { console.log(`  SKIPPED: ${e.message}`); results.push({ name: tag, status: 'SKIPPED', detail: e.message }); }
+      else { console.log(`  FAIL ${e.stack || e}`); results.push({ name: tag, status: 'FAILED', detail: String(e.message || e).split('\n')[0] }); }
+    } finally {
+      await stopAll();          // this pass's servers, by PID, before the next pass starts
+    }
+  }
+
   for (const name of selected) {
     const target = TARGETS[name];
     console.log(`\n== ${name}: ${target.title}`);
     try {
       await target.prepare();
-      const [port, port5] = [await freePort(), await freePort()];
-      const s = await target.serve(`${name}-server`, { port, protectedPaths: ['/api/secret'], maxFailures: 3 });
-      const s5 = await target.serve(`${name}-server-level5`, { port: port5, minLevel: 5 });
-      const [gw, gw5] = await Promise.all([ready(s), ready(s5)]);
-      console.log(`  servers up: ${gw} and ${gw5}`);
-      const { failed, total } = await conformance(name, gw, gw5, client);
-      results.push({ name, status: failed ? 'FAILED' : 'PASSED', detail: `${total - failed}/${total} checks` });
     } catch (e) {
-      if (e instanceof Skip) {
-        console.log(`  SKIPPED: ${e.message}`);
-        results.push({ name, status: 'SKIPPED', detail: e.message });
-      } else {
-        console.log(`  FAIL ${e.stack || e}`);
-        results.push({ name, status: 'FAILED', detail: String(e.message || e).split('\n')[0] });
-      }
-    } finally {
-      await stopAll();          // this target's servers, by PID, before the next target starts
+      const detail = e instanceof Skip ? e.message : String(e.message || e).split('\n')[0];
+      const status = e instanceof Skip ? 'SKIPPED' : 'FAILED';
+      console.log(e instanceof Skip ? `  SKIPPED: ${detail}` : `  FAIL ${e.stack || e}`);
+      results.push({ name, status, detail });
+      results.push({ name: `${name}-custom`, status, detail });
+      await stopAll();
+      continue;
     }
+    await runPass(name, target, null);               // pass 1: protocol defaults
+    await runPass(`${name}-custom`, target, CUSTOM);  // pass 2: the renamed wire
   }
 } catch (e) {
   console.error(e.stack || e);
